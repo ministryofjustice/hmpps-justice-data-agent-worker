@@ -86,6 +86,9 @@ class JdaWorkerServiceImpl(
     val time = LocalDateTime.now(ZoneOffset.UTC)
     var llmResponse: Any?
     val totalInputItems = jdaBatchProcesser.getJsonArraySize(jdaRequest.requestData)
+    var promptTokens = 0
+    var completionTokens = 0
+    var totalTokens = 0
     val requestHistory = RequestHistory(
       id = Generators.timeBasedEpochGenerator().generate(),
       synchronousRequest = true,
@@ -183,17 +186,7 @@ class JdaWorkerServiceImpl(
       historyStatus = Status.SUCCEEDED
       dataResponse = objectMapper.readTree(response!!.response)
     }
-    val totalOutputItems = jdaBatchProcesser.getJsonArraySize(dataResponse as Any)
-    requestHistory.new = false
-    requestHistory.status = historyStatus
-    requestHistory.completedAt = LocalDateTime.now(ZoneOffset.UTC)
-    requestHistory.promptTokens = response!!.promptTokens
-    requestHistory.completionTokens = response!!.completionTokens
-    requestHistory.totalTokens = response!!.totalTokens
-    requestHistory.totalOutputItems = totalOutputItems
-    requestHistoryService.saveRequestHistory(requestHistory)
-    completionTime = Duration.between(requestHistory.receivedAt, requestHistory.completedAt).toMillis()
-    var missingIdentifiers: Set<String>? = null
+    var missingIdentifiers: MutableSet<String>? = null
     var missingIdentifiersNum: Int? = null
     if (jdaRequest.validityIdentifier != null) {
       missingIdentifiers = mutableSetOf<String>()
@@ -206,8 +199,40 @@ class JdaWorkerServiceImpl(
       }
     }
     if (missingIdentifiers != null) {
-      missingIdentifiersNum = missingIdentifiers.size
+      if (missingIdentifiers.size != 0) {
+        val resp = retryFailedItems(
+          jdaRequest.requestData,
+          response?.response!!,
+          inputJsonPointer = jdaRequest.validityIdentifier?.keyInInputData!!,
+          outputJsonPointer = jdaRequest.validityIdentifier?.keyInOutputData!!,
+          missingIdentifiers,
+          promptVersionResponse = promptVersionResponse,
+          requestHistory = requestHistory,
+        )
+        dataResponse = objectMapper.readTree(resp.response)
+        if (resp.promptTokens != null) {
+          promptTokens += resp.promptTokens
+        }
+        if (resp.completionTokens != null) {
+          completionTokens += resp.completionTokens
+        }
+        if (resp.totalTokens != null) {
+          totalTokens += resp.totalTokens
+        }
+        missingIdentifiersNum = resp.failedItemIds?.size ?: 0
+      }
+      // missingIdentifiersNum = resp.//missingIdentifiers.size
     }
+    val totalOutputItems = jdaBatchProcesser.getJsonArraySize(dataResponse as Any)
+    requestHistory.new = false
+    requestHistory.status = historyStatus
+    requestHistory.completedAt = LocalDateTime.now(ZoneOffset.UTC)
+    requestHistory.promptTokens = response!!.promptTokens
+    requestHistory.completionTokens = response!!.completionTokens
+    requestHistory.totalTokens = response!!.totalTokens
+    requestHistory.totalOutputItems = totalOutputItems
+    requestHistoryService.saveRequestHistory(requestHistory)
+    completionTime = Duration.between(requestHistory.receivedAt, requestHistory.completedAt).toMillis()
     telemetryService.sendTelemetryData(
       eventName = AzureCustomEvents.SYNCHRONOUS_REQUEST_PROCESSED.toString(),
       queueName = null,
@@ -330,11 +355,11 @@ class JdaWorkerServiceImpl(
             if (promptVersionResponse.promptVersion.responseContract != null) {
               validateJsonDataWithJsonSchema(objectMapper.writeValueAsString(promptVersionResponse.promptVersion.responseContract), response.response, requestHistory, promptVersionResponse, false)
             }
-            val jsonNode = objectMapper.readTree(response.response)
+            /*val jsonNode = objectMapper.readTree(response.response)
             if (jsonNode.isArray) {
               val values = jsonNode as ArrayNode
               llmResponses.addAll(values)
-            }
+            }*/
             if (jdaRequest.validityIdentifier != null) {
               missingIdentifiers = mutableSetOf<String>()
               val inputIdentifiers = jsonPointerProcessor.getIdentifierFromJsonPath(request, jdaRequest.validityIdentifier.keyInInputData)
@@ -343,6 +368,37 @@ class JdaWorkerServiceImpl(
                 if (!outputIdentifiers.contains(inputIdentifier)) {
                   missingIdentifiers.add(inputIdentifier)
                 }
+              }
+              if (missingIdentifiers.size != 0) {
+                val res = retryFailedItems(
+                  jdaRequest.requestData,
+                  response.response,
+                  inputJsonPointer = jdaRequest.validityIdentifier.keyInInputData,
+                  outputJsonPointer = jdaRequest.validityIdentifier.keyInOutputData,
+                  missingIdentifiers,
+                  promptVersionResponse = promptVersionResponse,
+                  requestHistory = requestHistory,
+                )
+                val jsonNode = objectMapper.readTree(res.response)
+                if (jsonNode.isArray) {
+                  val values = jsonNode as ArrayNode
+                  llmResponses.addAll(values)
+                }
+                if (res.promptTokens != null) {
+                  promptTokens += res.promptTokens
+                }
+                if (res.completionTokens != null) {
+                  completionTokens += res.completionTokens
+                }
+                if (res.totalTokens != null) {
+                  totalTokens += res.totalTokens
+                }
+              }
+            } else {
+              val jsonNode = objectMapper.readTree(response.response)
+              if (jsonNode.isArray) {
+                val values = jsonNode as ArrayNode
+                llmResponses.addAll(values)
               }
             }
           }
@@ -658,6 +714,68 @@ class JdaWorkerServiceImpl(
     }
     return promptVersionResponse
   }
+
+  private suspend fun retryFailedItems(
+    inputData: Any,
+    outputData: Any,
+    inputJsonPointer: String,
+    outputJsonPointer: String,
+    failedItemIds: MutableSet<String>,
+    promptVersionResponse: PromptResponse,
+    requestHistory: RequestHistory,
+  ): LlmResponseData {
+    val inputArrayNode = jsonPointerProcessor.getMissingNode(inputData, inputJsonPointer, failedItemIds)
+    val outputArrayNode = jsonPointerProcessor.removeNotRequiredNode(outputData, outputJsonPointer, failedItemIds)
+    var promptTokens = 0
+    var completionTokens = 0
+    var totalTokens = 0
+    inputArrayNode.forEach { x ->
+      val requestData = objectMapper.readValue(objectMapper.writeValueAsString(x), Any::class.java)
+
+      for (i in 1..2) {
+        try {
+          val llmResponse = sendRequestToLlm(
+            convertMessageToPrompt(
+              promptVersionResponse.promptVersion.promptTemplate,
+              requestData as String,
+            ),
+            promptVersionResponse.promptVersion.llmModel,
+            false,
+            requestHistory,
+          )
+          val response = convertLlmResponseToApiResponse(llmResponse!!, null)
+          if (response.promptTokens != null) {
+            promptTokens = promptTokens + response.promptTokens
+          }
+          if (response.completionTokens != null) {
+            completionTokens = completionTokens + response.completionTokens
+          }
+          if (response.totalTokens != null) {
+            totalTokens = totalTokens + response.totalTokens
+          }
+          val inputIdentifier = jsonPointerProcessor.getSingleIdentifierFromJsonPath(x, inputJsonPointer)
+          val outputIdentifier = jsonPointerProcessor.getSingleIdentifierFromJsonPath(x, outputJsonPointer)
+          if (inputIdentifier != null && outputIdentifier != null && inputIdentifier == outputIdentifier) {
+            val jsonNode = objectMapper.readTree(response.response)
+            if (jsonNode.isArray) {
+              val values = jsonNode as ArrayNode
+              outputArrayNode.addAll(values)
+            }
+            failedItemIds.remove(inputIdentifier)
+          }
+          break
+        } catch (e: Exception) {
+        }
+      }
+    }
+    return LlmResponseData(
+      objectMapper.writeValueAsString(outputArrayNode),
+      promptTokens = promptTokens,
+      completionTokens = completionTokens,
+      totalTokens = totalTokens,
+      failedItemIds = failedItemIds,
+    )
+  }
 }
 
 data class LlmResponseData(
@@ -665,4 +783,5 @@ data class LlmResponseData(
   val promptTokens: Int?,
   val completionTokens: Int?,
   val totalTokens: Int?,
+  val failedItemIds: MutableSet<String>? = null,
 )
