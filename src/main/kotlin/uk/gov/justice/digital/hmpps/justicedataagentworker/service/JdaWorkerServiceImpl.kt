@@ -1,12 +1,10 @@
 package uk.gov.justice.digital.hmpps.justicedataagentworker.service
 
 import com.fasterxml.uuid.Generators
-import com.openai.models.chat.completions.ChatCompletion
 import io.swagger.v3.core.util.Json
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import org.slf4j.LoggerFactory
-import org.springframework.ai.chat.client.ChatClientResponse
 import org.springframework.ai.chat.messages.SystemMessage
 import org.springframework.ai.chat.messages.UserMessage
 import org.springframework.ai.chat.prompt.Prompt
@@ -35,6 +33,7 @@ import uk.gov.justice.digital.hmpps.justicedataagentworker.model.RequestHistory
 import uk.gov.justice.digital.hmpps.justicedataagentworker.model.Status
 import uk.gov.justice.digital.hmpps.justicedataagentworker.service.event.JdaMessagePublisher
 import uk.gov.justice.digital.hmpps.justicedataagentworker.service.integration.LiteLlmService
+import uk.gov.justice.digital.hmpps.justicedataagentworker.service.integration.LlmResponseData
 import uk.gov.justice.digital.hmpps.justicedataagentworker.validator.JsonPointerProcessor
 import uk.gov.justice.digital.hmpps.justicedataagentworker.validator.JsonSchemaValidator
 import uk.gov.justice.hmpps.sqs.HmppsQueueService
@@ -71,8 +70,7 @@ class JdaWorkerServiceImpl(
     jsonSchema: String?,
     useWebClient: Boolean,
   ): Any {
-    var response = liteLlmService.connect(prompt, model, useWebClient)
-    response = convertLlmResponseToApiResponse(response, null)
+    val response = liteLlmService.getLlmResponse(prompt, model, useWebClient, null)
     if (!jsonSchema.isNullOrBlank()) {
       logger.info("Validating data with json schema")
       jsonSchemaValidator.validateJson(jsonSchema, response.response)
@@ -86,6 +84,9 @@ class JdaWorkerServiceImpl(
     val time = LocalDateTime.now(ZoneOffset.UTC)
     var llmResponse: Any?
     val totalInputItems = jdaBatchProcesser.getJsonArraySize(jdaRequest.requestData)
+    var promptTokens = 0
+    var completionTokens = 0
+    var totalTokens = 0
     val requestHistory = RequestHistory(
       id = Generators.timeBasedEpochGenerator().generate(),
       synchronousRequest = true,
@@ -118,7 +119,7 @@ class JdaWorkerServiceImpl(
       }
       launch {
         try {
-          llmResponse = sendRequestToLlm(
+          response = liteLlmService.getLlmResponse(
             convertMessageToPrompt(
               promptVersionResponse.promptVersion.promptTemplate,
               inputJson,
@@ -127,7 +128,15 @@ class JdaWorkerServiceImpl(
             false,
             requestHistory,
           )
-          response = convertLlmResponseToApiResponse(llmResponse!!, requestHistory)
+          if (response.promptTokens != null) {
+            promptTokens += response.promptTokens!!
+          }
+          if (response.completionTokens != null) {
+            completionTokens += response.completionTokens!!
+          }
+          if (response.totalTokens != null) {
+            totalTokens += response.totalTokens!!
+          }
           if (promptVersionResponse.promptVersion.responseContract != null) {
             validateJsonDataWithJsonSchema(objectMapper.writeValueAsString(promptVersionResponse.promptVersion.responseContract), response.response, requestHistory, promptVersionResponse, false)
           }
@@ -183,17 +192,7 @@ class JdaWorkerServiceImpl(
       historyStatus = Status.SUCCEEDED
       dataResponse = objectMapper.readTree(response!!.response)
     }
-    val totalOutputItems = jdaBatchProcesser.getJsonArraySize(dataResponse as Any)
-    requestHistory.new = false
-    requestHistory.status = historyStatus
-    requestHistory.completedAt = LocalDateTime.now(ZoneOffset.UTC)
-    requestHistory.promptTokens = response!!.promptTokens
-    requestHistory.completionTokens = response!!.completionTokens
-    requestHistory.totalTokens = response!!.totalTokens
-    requestHistory.totalOutputItems = totalOutputItems
-    requestHistoryService.saveRequestHistory(requestHistory)
-    completionTime = Duration.between(requestHistory.receivedAt, requestHistory.completedAt).toMillis()
-    var missingIdentifiers: Set<String>? = null
+    var missingIdentifiers: MutableSet<String>? = null
     var missingIdentifiersNum: Int? = null
     if (jdaRequest.validityIdentifier != null) {
       missingIdentifiers = mutableSetOf<String>()
@@ -206,8 +205,40 @@ class JdaWorkerServiceImpl(
       }
     }
     if (missingIdentifiers != null) {
-      missingIdentifiersNum = missingIdentifiers.size
+      if (missingIdentifiers.size != 0) {
+        val resp = retryFailedItems(
+          jdaRequest.requestData,
+          response?.response!!,
+          inputJsonPointer = jdaRequest.validityIdentifier?.keyInInputData!!,
+          outputJsonPointer = jdaRequest.validityIdentifier?.keyInOutputData!!,
+          missingIdentifiers,
+          promptVersionResponse = promptVersionResponse,
+          requestHistory = requestHistory,
+        )
+        dataResponse = objectMapper.readTree(resp.response)
+        if (resp.promptTokens != null) {
+          promptTokens += resp.promptTokens
+        }
+        if (resp.completionTokens != null) {
+          completionTokens += resp.completionTokens
+        }
+        if (resp.totalTokens != null) {
+          totalTokens += resp.totalTokens
+        }
+        missingIdentifiersNum = resp.failedItemIds?.size ?: 0
+      }
+      // missingIdentifiersNum = resp.//missingIdentifiers.size
     }
+    val totalOutputItems = jdaBatchProcesser.getJsonArraySize(dataResponse as Any)
+    requestHistory.new = false
+    requestHistory.status = historyStatus
+    requestHistory.completedAt = LocalDateTime.now(ZoneOffset.UTC)
+    requestHistory.promptTokens = response!!.promptTokens
+    requestHistory.completionTokens = response!!.completionTokens
+    requestHistory.totalTokens = response!!.totalTokens
+    requestHistory.totalOutputItems = totalOutputItems
+    requestHistoryService.saveRequestHistory(requestHistory)
+    completionTime = Duration.between(requestHistory.receivedAt, requestHistory.completedAt).toMillis()
     telemetryService.sendTelemetryData(
       eventName = AzureCustomEvents.SYNCHRONOUS_REQUEST_PROCESSED.toString(),
       queueName = null,
@@ -294,7 +325,7 @@ class JdaWorkerServiceImpl(
       outputItemsNum = null,
       missingIdentifiersNum = null,
     )
-    val jdaRequests = jdaBatchProcesser.processJdaRequest(jdaRequest, promptVersionResponse.promptVersion.batchSize)
+    val jdaRequests = jdaBatchProcesser.splitJdaRequestIntoChunks(jdaRequest, promptVersionResponse.promptVersion.batchSize)
     val llmResponses = JsonNodeFactory.instance.arrayNode()
     var error: Error? = null
     var historyStatus: Status?
@@ -308,7 +339,7 @@ class JdaWorkerServiceImpl(
       launch {
         try {
           jdaRequests.forEach { request ->
-            llmResponse = sendRequestToLlm(
+            val response = liteLlmService.getLlmResponse(
               convertMessageToPrompt(
                 promptVersionResponse.promptVersion.promptTemplate,
                 Json.pretty(request.requestData),
@@ -317,7 +348,6 @@ class JdaWorkerServiceImpl(
               false,
               requestHistory,
             )
-            val response = convertLlmResponseToApiResponse(llmResponse!!, requestHistory)
             if (response.promptTokens != null) {
               promptTokens += response.promptTokens
             }
@@ -330,11 +360,6 @@ class JdaWorkerServiceImpl(
             if (promptVersionResponse.promptVersion.responseContract != null) {
               validateJsonDataWithJsonSchema(objectMapper.writeValueAsString(promptVersionResponse.promptVersion.responseContract), response.response, requestHistory, promptVersionResponse, false)
             }
-            val jsonNode = objectMapper.readTree(response.response)
-            if (jsonNode.isArray) {
-              val values = jsonNode as ArrayNode
-              llmResponses.addAll(values)
-            }
             if (jdaRequest.validityIdentifier != null) {
               missingIdentifiers = mutableSetOf<String>()
               val inputIdentifiers = jsonPointerProcessor.getIdentifierFromJsonPath(request, jdaRequest.validityIdentifier.keyInInputData)
@@ -343,6 +368,37 @@ class JdaWorkerServiceImpl(
                 if (!outputIdentifiers.contains(inputIdentifier)) {
                   missingIdentifiers.add(inputIdentifier)
                 }
+              }
+              if (missingIdentifiers.size != 0) {
+                val res = retryFailedItems(
+                  jdaRequest.requestData,
+                  response.response,
+                  inputJsonPointer = jdaRequest.validityIdentifier.keyInInputData,
+                  outputJsonPointer = jdaRequest.validityIdentifier.keyInOutputData,
+                  missingIdentifiers,
+                  promptVersionResponse = promptVersionResponse,
+                  requestHistory = requestHistory,
+                )
+                val jsonNode = objectMapper.readTree(res.response)
+                if (jsonNode.isArray) {
+                  val values = jsonNode as ArrayNode
+                  llmResponses.addAll(values)
+                }
+                if (res.promptTokens != null) {
+                  promptTokens += res.promptTokens
+                }
+                if (res.completionTokens != null) {
+                  completionTokens += res.completionTokens
+                }
+                if (res.totalTokens != null) {
+                  totalTokens += res.totalTokens
+                }
+              }
+            } else {
+              val jsonNode = objectMapper.readTree(response.response)
+              if (jsonNode.isArray) {
+                val values = jsonNode as ArrayNode
+                llmResponses.addAll(values)
               }
             }
           }
@@ -610,46 +666,6 @@ class JdaWorkerServiceImpl(
     }
   }
 
-  private suspend fun convertLlmResponseToApiResponse(llmResponse: Any, requestHistory: RequestHistory?): LlmResponseData {
-    try {
-      var response = llmResponse
-      var promptTokens: Int?
-      var completionTokens: Int?
-      var totalTokens: Int?
-      if (response is ChatCompletion) {
-        val message = response.choices().get(0) as Map<String, Any>
-        val content = message["message"] as Map<String, Any>
-        promptTokens = response.usage().get().promptTokens().toInt()
-        completionTokens = response.usage().get().completionTokens().toInt()
-        totalTokens = response.usage().get().totalTokens().toInt()
-        response = content["content"] as String
-        response = response.replace("```json", "")
-        response = response.replace("```", "")
-        response = response.replace("\n", "")
-      }
-      if (response is ChatClientResponse) {
-        promptTokens = response.chatResponse!!.metadata.usage.promptTokens
-        completionTokens = response.chatResponse!!.metadata.usage.completionTokens
-        totalTokens = response.chatResponse!!.metadata.usage.totalTokens
-        response = response.chatResponse!!.result!!.output.text!!
-        response = response.replace("```json", "")
-        response = response.replace("```", "")
-        response = response.replace("\n", "")
-      } else {
-        throw IllegalArgumentException("Unknown format response from LLM")
-      }
-      return LlmResponseData(response, promptTokens, completionTokens, totalTokens)
-    } catch (e: Exception) {
-      logger.error("Error occurred while processing llm response: ${e.message}")
-      requestHistory?.new = false
-      requestHistory?.status = Status.FAILED
-      requestHistory?.errorAt = LocalDateTime.now(ZoneOffset.UTC)
-      requestHistory?.errorMessage = e.message
-      if (requestHistory != null) requestHistoryService.saveRequestHistory(requestHistory)
-      throw LiteLlmException("Error occurred while processing llm response: ${e.message}")
-    }
-  }
-
   private suspend fun getPromptFromJdaRequest(jdaRequest: JdaRequest): PromptResponse {
     val promptVersionResponse = if (jdaRequest.prompt.version != null) {
       promptService.getPromptsByKeyAndVersion(jdaRequest.prompt.key, jdaRequest.prompt.version.toInt())
@@ -658,11 +674,83 @@ class JdaWorkerServiceImpl(
     }
     return promptVersionResponse
   }
-}
 
-data class LlmResponseData(
-  val response: String,
-  val promptTokens: Int?,
-  val completionTokens: Int?,
-  val totalTokens: Int?,
-)
+  private suspend fun retryFailedItems(
+    inputData: Any,
+    outputData: Any,
+    inputJsonPointer: String,
+    outputJsonPointer: String,
+    failedItemIds: MutableSet<String>,
+    promptVersionResponse: PromptResponse,
+    requestHistory: RequestHistory,
+  ): LlmResponseData {
+    val inputArrayNode = jsonPointerProcessor.getMissingNode(inputData, inputJsonPointer, failedItemIds)
+    val outputArrayNode = jsonPointerProcessor.removeNotRequiredNode(outputData, outputJsonPointer, failedItemIds)
+    var promptTokens = 0
+    var completionTokens = 0
+    var totalTokens = 0
+    inputArrayNode.forEach { x ->
+      val requestData = objectMapper.readValue(objectMapper.writeValueAsString(x), Any::class.java)
+
+      for (i in 1..2) {
+        try {
+          val llmResponse = sendRequestToLlm(
+            convertMessageToPrompt(
+              promptVersionResponse.promptVersion.promptTemplate,
+              requestData as String,
+            ),
+            promptVersionResponse.promptVersion.llmModel,
+            false,
+            requestHistory,
+          )
+          val response = liteLlmService.getLlmResponse(
+            convertMessageToPrompt(
+              promptVersionResponse.promptVersion.promptTemplate,
+              requestData as String,
+            ),
+            promptVersionResponse.promptVersion.llmModel,
+            false,
+            null,
+          )
+          if (response.promptTokens != null) {
+            promptTokens = promptTokens + response.promptTokens
+          }
+          if (response.completionTokens != null) {
+            completionTokens = completionTokens + response.completionTokens
+          }
+          if (response.totalTokens != null) {
+            totalTokens = totalTokens + response.totalTokens
+          }
+          if (promptVersionResponse.promptVersion.responseContract != null) {
+            validateJsonDataWithJsonSchema(
+              objectMapper.writeValueAsString(promptVersionResponse.promptVersion.responseContract),
+              response.response,
+              null,
+              promptVersionResponse,
+              false,
+            )
+          }
+          val inputIdentifier = jsonPointerProcessor.getSingleIdentifierFromJsonPath(x, inputJsonPointer)
+          val outputIdentifier = jsonPointerProcessor.getSingleIdentifierFromJsonPath(x, outputJsonPointer)
+          if (inputIdentifier != null && outputIdentifier != null && inputIdentifier == outputIdentifier) {
+            val jsonNode = objectMapper.readTree(response.response)
+            if (jsonNode.isArray) {
+              val values = jsonNode as ArrayNode
+              outputArrayNode.addAll(values)
+            }
+            failedItemIds.remove(inputIdentifier)
+          }
+          break
+        } catch (e: Exception) {
+        }
+      }
+    }
+    return LlmResponseData(
+      objectMapper.writeValueAsString(outputArrayNode),
+      promptTokens = promptTokens,
+      completionTokens = completionTokens,
+      totalTokens = totalTokens,
+      failedItemIds = failedItemIds,
+    )
+  }
+}
