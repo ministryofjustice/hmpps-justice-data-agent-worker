@@ -31,11 +31,11 @@ class JdaBatchProcesserTest(@Autowired private val jdaBatchProcesser: JdaBatchPr
     val req = ObjectMapper().readValue(value, JdaRequest::class.java)
     var jdaRequests: List<JdaRequest> = mutableListOf()
     runBlocking {
-      jdaRequests = jdaBatchProcesser.processJdaRequest(req, 1)
+      jdaRequests = jdaBatchProcesser.splitJdaRequestIntoChunks(req, 1)
     }
     assertEquals(5, jdaRequests.size)
     runBlocking {
-      jdaRequests = jdaBatchProcesser.processJdaRequest(req, 0)
+      jdaRequests = jdaBatchProcesser.splitJdaRequestIntoChunks(req, 0)
     }
     assertEquals(1, jdaRequests.size)
   }
@@ -53,7 +53,7 @@ class JdaBatchProcesserTest(@Autowired private val jdaBatchProcesser: JdaBatchPr
     val req = ObjectMapper().readValue(value, JdaRequest::class.java)
     assertThrows(JdaValidationException::class.java) {
       runBlocking {
-        jdaBatchProcesser.processJdaRequest(req, 1)
+        jdaBatchProcesser.splitJdaRequestIntoChunks(req, 1)
       }
     }
   }
@@ -65,7 +65,7 @@ class JdaBatchProcesserTest(@Autowired private val jdaBatchProcesser: JdaBatchPr
     val req = ObjectMapper().readValue(value, JdaRequest::class.java)
     var jdaRequests: List<JdaRequest> = mutableListOf()
     runBlocking {
-      jdaRequests = jdaBatchProcesser.processJdaRequest(req, null)
+      jdaRequests = jdaBatchProcesser.splitJdaRequestIntoChunks(req, null)
     }
     assertEquals(1, jdaRequests.size)
   }

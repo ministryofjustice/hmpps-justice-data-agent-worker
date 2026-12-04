@@ -15,7 +15,7 @@ import uk.gov.justice.digital.hmpps.justicedataagentworker.integration.wiremock.
 
 class LiteLlmServiceTest : IntegrationTestBase() {
 
-  @Autowired
+  @Autowired()
   private lateinit var service: LiteLlmService
 
   @BeforeEach
